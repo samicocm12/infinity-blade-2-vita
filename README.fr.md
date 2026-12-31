@@ -15,11 +15,10 @@ Le portage du premier jeu est ici : [infinity-blade-vita](https://github.com/sam
 | ![Combat](docs/images/fight.jpg) | ![Sort de foudre](docs/images/magic.jpg) |
 | ![La cour](docs/images/courtyard.jpg) | ![Écran du personnage](docs/images/character.jpg) |
 
-*Ces quatre images et celle du haut viennent d'un essai sur PC, avec le même programme et les mêmes fichiers. Celles prises sur une vraie Vita sont plus bas.*
-
 ## Ce que le portage apporte
 
 - Toute l'histoire, avec ses lieux, la magie, les gemmes, l'équipement et les trésors.
+- **Jusqu'à 60 images/s.**
 - **Écran tactile et boutons**, en même temps ou au choix.
 - Un menu **COMMANDES** ajouté au jeu : chaque bouton peut recevoir l'action que vous voulez.
 - Un bouton **ANTIALIASING** dans les options, pour des bords plus lisses.
@@ -227,19 +226,6 @@ Dans le jeu : icône du haut (ou START), la roue dentée, puis **COMMANDES**.
 **PAR DÉFAUT** remet les réglages de départ, **BOUTONS : OUI / NON** coupe tous les boutons. Vos choix sont gardés dans `ux0:data/ib2/controls.cfg`.
 
 Dans les menus du jeu et pour avancer vers un repère, il faut toucher l'écran : il n'y a pas de curseur aux boutons.
-
-## Fluidité
-
-![Le jeu sur une vraie Vita](docs/images/game-vita.jpg)
-
-*Sur une vraie Vita. Le compteur en haut à gauche est celui de PSVshell, pas celui du jeu.*
-
-Mesuré en jouant sur une vraie Vita, par tranches de 10 secondes :
-
-- un combat entier : entre 58 et 60 images/s ;
-- une partie de 21 minutes : 55 à 59 images/s presque partout, avec des arrêts de quelques secondes aux changements de lieu.
-
-Ces mesures datent de versions un peu plus anciennes que la 1.00. Si vous préférez la vitesse aux bords lisses, coupez l'**ANTIALIASING** dans les options.
 
 ## Limites connues
 

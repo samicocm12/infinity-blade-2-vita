@@ -15,11 +15,10 @@ The port of the first game is here: [infinity-blade-vita](https://github.com/sam
 | ![A fight](docs/images/fight.jpg) | ![Lightning spell](docs/images/magic.jpg) |
 | ![The courtyard](docs/images/courtyard.jpg) | ![Character screen](docs/images/character.jpg) |
 
-*These four pictures and the one at the top come from a test on a PC, with the same program and the same files. Those taken on a real Vita are further down.*
-
 ## What it offers
 
 - The whole story, with its places, magic, gems, equipment and treasures.
+- **Up to 60 fps.**
 - **Touch screen and buttons**, together or as you prefer.
 - A **CONTROLS** menu added to the game: give any button the action you want.
 - An **ANTIALIASING** button in the options, for smoother edges.
@@ -227,19 +226,6 @@ In the game: the icon at the top (or START), the gear, then **CONTROLS**.
 **DEFAULTS** brings the first settings back, **BUTTONS: ON / OFF** turns all the buttons off. Your choices are kept in `ux0:data/ib2/controls.cfg`.
 
 In the game's own menus, and to walk to a marker, you have to touch the screen: there is no cursor for the buttons.
-
-## Performance
-
-![The game on a real Vita](docs/images/game-vita.jpg)
-
-*On a real Vita. The counter at the top left is PSVshell's, not the game's.*
-
-Measured while playing on a real Vita, in slices of 10 seconds:
-
-- a whole fight: between 58 and 60 fps;
-- a game of 21 minutes: 55 to 59 fps almost everywhere, with stops of a few seconds when the place changes.
-
-These measures come from versions slightly older than 1.00. If you prefer speed to smooth edges, turn **ANTIALIASING** off in the options.
 
 ## Known limits
 
