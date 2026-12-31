@@ -1,0 +1,22 @@
+# fetched or built
+deps/
+build/
+for-the-vita/
+# never the game's own files
+*.apk
+*.ipa
+*.so
+*.obb
+*.xxx
+*.tfc
+*.pak
+*.mp4
+*.exe
+*.suprx
+*.skprx
+ib2.dat
+textures.bin
+textures.tbl
+SwordSave.bin
+shader_cache/
+*.vpk

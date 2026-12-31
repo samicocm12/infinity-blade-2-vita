@@ -1,0 +1,790 @@
+diff --git a/source/custom_shaders.c b/source/custom_shaders.c
+index eafb573..2b0b517 100644
+--- a/source/custom_shaders.c
++++ b/source/custom_shaders.c
+@@ -219,7 +219,8 @@ char vgl_file_cache_path[256];
+ #endif
+ 	
+ #define setup_frag_program() \
+-	if ((p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float)) { \
++	if ((p->blend_info.raw != blend_info.raw) || (is_fbo_float != p->is_fbo_float) || (cur_msaa != p->msaa)) { \
++		p->msaa = cur_msaa; \
+ 		p->is_fbo_float = is_fbo_float; \
+ 		p->blend_info.raw = blend_info.raw; \
+ 		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4); \
+@@ -342,6 +343,11 @@ typedef struct {
+ 	SceGxmVertexAttribute attr[VERTEX_ATTRIBS_NUM];
+ 	SceGxmVertexStream stream[VERTEX_ATTRIBS_NUM];
+ 	uint8_t attr_map[VERTEX_ATTRIBS_NUM];
++	// ib1: vertex layout vprog was made for (0 attributes: none yet)
++	uint8_t vp_num;
++	SceGxmShaderPatcherId vp_id;
++	SceGxmVertexAttribute vp_attr[VERTEX_ATTRIBS_NUM];
++	SceGxmVertexStream vp_stream[VERTEX_ATTRIBS_NUM];
+ 	SceGxmVertexProgram *vprog;
+ 	SceGxmFragmentProgram *fprog;
+ 	blend_config blend_info;
+@@ -365,12 +371,26 @@ typedef struct {
+ 	GLuint attr_highest_idx;
+ 	GLboolean has_unaligned_attrs;
+ 	GLboolean is_fbo_float;
++	SceGxmMultisampleMode msaa; // IB2
+ 	uint8_t num_glsl_attr;
+ 	attr_mapping *glsl_attr_map;
+ 	void *unif_fbuffer;
+ 	void *unif_vbuffer;
+ } program;
+ 
++// ib1: asking the system for a vertex program on every draw is slow, and most
++// draws use the same layout as the one before.
++static inline void cached_vertex_program(program *p, SceGxmVertexAttribute *attributes, SceGxmVertexStream *streams) {
++	int n = p->attr_num;
++	if (n && p->vp_num == n && p->vp_id == p->vshader->id && !memcmp(p->vp_attr, attributes, n * sizeof(*attributes)) && !memcmp(p->vp_stream, streams, n * sizeof(*streams)))
++		return;
++	patch_vertex_program(gxm_shader_patcher, p->vshader->id, attributes, n, streams, n, &p->vprog);
++	p->vp_num = n;
++	p->vp_id = p->vshader->id;
++	memcpy(p->vp_attr, attributes, n * sizeof(*attributes));
++	memcpy(p->vp_stream, streams, n * sizeof(*streams));
++}
++
+ // Internal shaders and array
+ static shader shaders[MAX_CUSTOM_SHADERS];
+ static program progs[MAX_CUSTOM_PROGRAMS];
+@@ -871,7 +891,7 @@ void _glMultiDrawArrays_CustomShadersIMPL(SceGxmPrimitiveType gxm_p, uint16_t *i
+ #endif
+ 
+ 	// Uploading new vertex program
+-	patch_vertex_program(gxm_shader_patcher, p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
++	cached_vertex_program(p, attributes, streams);
+ 	sceGxmSetVertexProgram(gxm_context, p->vprog);
+ 
+ 	// Uploading both fragment and vertex uniforms data
+@@ -1115,7 +1135,7 @@ GLboolean _glDrawArrays_CustomShadersIMPL(GLint first, GLsizei count, GLboolean
+ #endif
+ 
+ 	// Uploading new vertex program
+-	patch_vertex_program(gxm_shader_patcher, p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
++	cached_vertex_program(p, attributes, streams);
+ 	sceGxmSetVertexProgram(gxm_context, p->vprog);
+ 
+ 	// Uploading both fragment and vertex uniforms data
+@@ -1395,7 +1415,7 @@ GLboolean _glDrawElements_CustomShadersIMPL(uint16_t *idx_buf, GLsizei count, ui
+ #endif
+ 
+ 	// Uploading new vertex program
+-	patch_vertex_program(gxm_shader_patcher, p->vshader->id, attributes, p->attr_num, streams, p->attr_num, &p->vprog);
++	cached_vertex_program(p, attributes, streams);
+ 	sceGxmSetVertexProgram(gxm_context, p->vprog);
+ 
+ 	// Uploading both fragment and vertex uniforms data
+@@ -1880,6 +1900,7 @@ GLuint glCreateProgram(void) {
+ 			res = i--;
+ 			progs[i].status = PROG_UNLINKED;
+ 			progs[i].attr_num = 0;
++			progs[i].vp_num = 0;
+ #ifdef ENABLE_LEGACY_PIPELINE
+ 			progs[i].attr_mode = VGL_ATTRIB_REGULAR;
+ #endif
+@@ -2115,6 +2136,7 @@ void glLinkProgram(GLuint progr) {
+ 
+ 	// Grabbing passed program
+ 	program *p = &progs[progr - 1];
++	p->vp_num = 0; // ib1: new shaders, the kept vertex program no longer fits
+ #ifndef SKIP_ERROR_HANDLING
+ 	if (glsl_sema_mode == VGL_MODE_POSTPONED) {
+ 		if (!(p->fshader->prog || (p->fshader->is_glsl && p->fshader->source)) || !(p->vshader->prog || (p->vshader->is_glsl && p->vshader->source))) {
+@@ -2135,8 +2157,14 @@ void glLinkProgram(GLuint progr) {
+ #ifdef HAVE_SHADER_CACHE
+ 		char frag_fname[256], vert_fname[256];
+ 		char *fname;
++		// ib1: a pair is translated together, so its key covers both shaders. One already
++		// compiled no longer has its source: what counts then is its bindings.
++		uint64_t pair_key[2];
++		pair_key[0] = p->vshader->prog ? XXH3_64bits(&p->vshader->semantics, sizeof(binds_map)) : XXH3_64bits(p->vshader->source, p->vshader->size);
++		pair_key[1] = p->fshader->prog ? XXH3_64bits(&p->fshader->semantics, sizeof(binds_map)) : XXH3_64bits(p->fshader->source, p->fshader->size);
++		unsigned long long pair_hash = XXH3_64bits(pair_key, sizeof(pair_key));
+ 		if (!p->vshader->prog) {
+-			sprintf(vert_fname, "%s/%llX.gxp", vgl_shader_cache_path, XXH3_64bits(p->vshader->source, p->vshader->size));
++			sprintf(vert_fname, "%s/%016llX-v.gxp", vgl_shader_cache_path, pair_hash);
+ 			SceUID f = sceIoOpen(vert_fname, SCE_O_RDONLY, 0777);
+ 			if (f >= 0) {
+ 				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+@@ -2149,7 +2177,7 @@ void glLinkProgram(GLuint progr) {
+ 			}
+ 		}
+ 		if (!p->fshader->prog) {
+-			sprintf(frag_fname, "%s/%llX.gxp", vgl_shader_cache_path, XXH3_64bits(p->fshader->source, p->fshader->size));
++			sprintf(frag_fname, "%s/%016llX-f.gxp", vgl_shader_cache_path, pair_hash);
+ 			SceUID f = sceIoOpen(frag_fname, SCE_O_RDONLY, 0777);
+ 			if (f >= 0) {
+ 				size_t sz = sceIoLseek(f, 0, SCE_SEEK_END);
+@@ -2378,10 +2406,12 @@ void glLinkProgram(GLuint progr) {
+ #ifdef ENABLE_LEGACY_PIPELINE
+ 	// Creating fragment and vertex program via sceGxmShaderPatcher if using vgl* draw pipeline
+ 	if (p->attr_mode != VGL_ATTRIB_REGULAR) {
++		p->vp_num = 0;
+ 		patch_vertex_program(gxm_shader_patcher, p->vshader->id, p->attr, p->attr_num,
+ 			p->stream, p->attr_mode == VGL_ATTRIB_UNPACKED ? p->attr_num : 1, &p->vprog);
+ 		rebuild_frag_shader(p->fshader->id, &p->fprog, (SceGxmProgram *)p->vshader->prog, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4);
+ 		p->is_fbo_float = is_fbo_float;
++		p->msaa = cur_msaa;
+ 
+ 		// Populating current blend settings
+ 		p->blend_info.raw = blend_info.raw;
+diff --git a/source/framebuffers.c b/source/framebuffers.c
+index d477667..4c892ad 100644
+--- a/source/framebuffers.c
++++ b/source/framebuffers.c
+@@ -215,6 +215,8 @@ inline __attribute__((always_inline)) void glGenFramebuffers(GLsizei n, GLuint *
+ 			framebuffers[i].depthbuffer_ptr = NULL;
+ 			framebuffers[i].target = NULL;
+ 			framebuffers[i].tex = NULL;
++			framebuffers[i].depth_tex = NULL;
++			framebuffers[i].msaa = msaa_mode;
+ 		}
+ 		if (j >= n)
+ 			break;
+@@ -275,6 +277,7 @@ void glDeleteFramebuffers(GLsizei n, const GLuint *ids) {
+ 			if (fb->target) {
+ 				mark_rt_as_dirty(fb->target);
+ 			}
++			fb_detach_depth_texture(fb);
+ #ifndef DEPTH_STENCIL_HACK
+ 			if (fb->depthbuffer_ptr) {
+ 				mark_as_dirty(fb->depthbuffer_ptr->depthData);
+@@ -358,6 +361,9 @@ void glFramebufferRenderbuffer(GLenum target, GLenum attachment, GLenum renderbu
+ 	}
+ #endif
+ 
++	// IB2: a renderbuffer attachment replaces a depth texture
++	fb_detach_depth_texture(fb);
++
+ 	// Discarding any previously bound hidden depth buffers
+ 	if (fb->depthbuffer_ptr) {
+ #ifndef DEPTH_STENCIL_HACK
+@@ -390,6 +396,9 @@ void glNamedFramebufferRenderbuffer(GLuint target, GLenum attachment, GLenum ren
+ 
+ 	framebuffer *fb = (framebuffer *)target;
+ 
++	// IB2: a renderbuffer attachment replaces a depth texture
++	fb_detach_depth_texture(fb);
++
+ 	// Discarding any previously bound hidden depth buffers
+ 	if (fb->depthbuffer_ptr) {
+ #ifndef DEPTH_STENCIL_HACK
+@@ -525,13 +534,13 @@ GLenum glCheckFramebufferStatus(GLenum target) {
+ 		SET_GL_ERROR_WITH_RET(GL_INVALID_ENUM, GL_FRAMEBUFFER_COMPLETE)
+ 	}
+ 
+-	return (!fb || fb->tex) ? GL_FRAMEBUFFER_COMPLETE : GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
++	return (!fb || fb->tex || (depth_only_framebuffers && fb->depth_tex)) ? GL_FRAMEBUFFER_COMPLETE : GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+ }
+ 
+ GLenum glCheckNamedFramebufferStatus(GLuint target, GLenum dummy) {
+ 	framebuffer *fb = (framebuffer *)target;
+ 
+-	return (!fb || fb->tex) ? GL_FRAMEBUFFER_COMPLETE : GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
++	return (!fb || fb->tex || (depth_only_framebuffers && fb->depth_tex)) ? GL_FRAMEBUFFER_COMPLETE : GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+ }
+ 
+ void glGetFramebufferAttachmentParameteriv(GLenum target, GLenum attachment, GLenum pname, GLint *params) {
+diff --git a/source/gxm.c b/source/gxm.c
+index 1c71013..68c223c 100644
+--- a/source/gxm.c
++++ b/source/gxm.c
+@@ -71,6 +71,7 @@ SceGxmContext *gxm_context; // sceGxm context instance
+ GLenum vgl_error = GL_NO_ERROR; // Error returned by glGetError
+ SceGxmShaderPatcher *gxm_shader_patcher; // sceGxmShaderPatcher shader patcher instance
+ GLboolean is_fbo_float = GL_FALSE; // Current framebuffer mode
++SceGxmMultisampleMode cur_msaa = SCE_GXM_MULTISAMPLE_NONE; // IB2: mode of the scene being drawn
+ 
+ #ifdef HAVE_PROFILING
+ uint32_t frame_profiler_cnt = 0;
+@@ -149,13 +150,13 @@ razor_results razor_metrics;
+ GLboolean has_razor_live = GL_FALSE; // Flag for live metrics support with sceRazor
+ #endif
+ 
+-static inline __attribute__((always_inline)) int setup_render_target(SceGxmRenderTarget **rt, int w, int h, int refs) {
++static inline __attribute__((always_inline)) int setup_render_target(SceGxmRenderTarget **rt, int w, int h, int refs, SceGxmMultisampleMode mode) {
+ 	SceGxmRenderTargetParams renderTargetParams;
+ 	vgl_memset(&renderTargetParams, 0, sizeof(SceGxmRenderTargetParams));
+ 	renderTargetParams.width = w ? w : 1;
+ 	renderTargetParams.height = h ? h : 1;
+ 	renderTargetParams.scenesPerFrame = refs;
+-	renderTargetParams.multisampleMode = msaa_mode;
++	renderTargetParams.multisampleMode = mode;
+ 	renderTargetParams.driverMemBlock = -1;
+ 	return sceGxmCreateRenderTarget(&renderTargetParams, rt);
+ }
+@@ -175,7 +176,7 @@ render_target *get_free_render_target(int w, int h) {
+ 			}
+ 		} else {
+ 			rt_list[i].max_refs = w > MAX_SHARED_RT_SIZE ? 1 : MAX_SCENES_PER_FRAME;
+-			int r = setup_render_target(&rt_list[i].rt, w, h, rt_list[i].max_refs);
++			int r = setup_render_target(&rt_list[i].rt, w, h, rt_list[i].max_refs, msaa_mode);
+ #ifdef LOG_ERRORS
+ 			if (r)
+ 				vgl_log("%s:%d Failed to create a shared rendertarget of size %dx%d (%s).\n", __FILE__, __LINE__, w, h, get_gxm_error_literal(r));
+@@ -434,7 +435,7 @@ void init_gxm_context(SceGxmContext **ctx, uint8_t ctx_slot) {
+ 
+ void create_display_render_target(void) {
+ 	// Creating render target for the display
+-	setup_render_target(&gxm_render_target, DISPLAY_WIDTH, DISPLAY_HEIGHT, gxm_display_rt_size);
++	setup_render_target(&gxm_render_target, DISPLAY_WIDTH, DISPLAY_HEIGHT, gxm_display_rt_size, msaa_mode);
+ }
+ 
+ void init_display_color_surfaces(GLboolean is_swap) {
+@@ -477,15 +478,15 @@ void init_display_color_surfaces(GLboolean is_swap) {
+ 	}
+ }
+ 
+-void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil) {
++void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil, SceGxmMultisampleMode mode) {
+ 	// Calculating sizes for depth and stencil surfaces
+ 	unsigned int depth_stencil_width = VGL_ALIGN(w, SCE_GXM_TILE_SIZEX);
+ #ifndef DEPTH_STENCIL_HACK
+ 	unsigned int depth_stencil_height = VGL_ALIGN(h, SCE_GXM_TILE_SIZEY);
+ 	unsigned int depth_stencil_samples = depth_stencil_width * depth_stencil_height;
+-	if (msaa_mode == SCE_GXM_MULTISAMPLE_2X)
++	if (mode == SCE_GXM_MULTISAMPLE_2X)
+ 		depth_stencil_samples *= 2;
+-	else if (msaa_mode == SCE_GXM_MULTISAMPLE_4X)
++	else if (mode == SCE_GXM_MULTISAMPLE_4X)
+ 		depth_stencil_samples *= 4;
+ 
+ 	// Allocating depth surface
+@@ -506,7 +507,7 @@ void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface
+ 	vglDepthStencilSurfaceInit(surface,
+ 		has_stencil ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8 : SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M,
+ 		SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR,
+-		msaa_mode == SCE_GXM_MULTISAMPLE_4X ? depth_stencil_width * 2 : depth_stencil_width,
++		mode == SCE_GXM_MULTISAMPLE_4X ? depth_stencil_width * 2 : depth_stencil_width,
+ #ifdef DEPTH_STENCIL_HACK
+ 		// Vita's GPU can run without actual depth/stencil memory as far as no partial rendering is hit
+ 		NULL, NULL);
+@@ -521,7 +522,7 @@ void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface
+ }
+ 
+ void init_display_depth_stencil_surfaces(void) {
+-	init_depth_stencil_buffer(DISPLAY_WIDTH, DISPLAY_HEIGHT, &gxm_depth_stencil_surface, GL_TRUE);
++	init_depth_stencil_buffer(DISPLAY_WIDTH, DISPLAY_HEIGHT, &gxm_depth_stencil_surface, GL_TRUE, msaa_mode);
+ }
+ 
+ void start_shader_patcher(void) {
+@@ -569,6 +570,8 @@ static inline __attribute__((always_inline)) void scene_end(void) {
+ 		sceDisplayWaitVblankStartMulti(vsync_interval);
+ }
+ 
++GLboolean depth_load_useless = GL_FALSE;
++
+ void scene_reset(void) {
+ 	if (in_use_framebuffer != active_write_fb || needs_scene_reset || dirty_framebuffer || dirty_query) {
+ 		dirty_framebuffer = GL_FALSE;
+@@ -577,6 +580,29 @@ void scene_reset(void) {
+ 		in_use_framebuffer = active_write_fb;
+ 		is_fbo_float = in_use_framebuffer ? in_use_framebuffer->is_float : GL_FALSE;
+ 
++		// IB2: the scene, the first framebuffer of the screen's size with a depth and stencil buffer, is
++		// drawn with the samples asked by vglSetSceneMultisample. May change at any time: the depth
++		// buffer is then made again.
++		static framebuffer *scene_fb;
++		framebuffer *fb = in_use_framebuffer;
++		if (fb && !fb->depth_tex && fb->tex && fb->width == DISPLAY_WIDTH && fb->height == DISPLAY_HEIGHT && (fb->depthbuffer_state & DEPTHBUFFER_WANTS_STENCIL)) {
++			if (!scene_fb || !scene_fb->active)
++				scene_fb = fb;
++			SceGxmMultisampleMode wanted = fb == scene_fb ? scene_msaa : msaa_mode;
++			if (fb->msaa != wanted) {
++				if (fb->depthbuffer_ptr) {
++#ifndef DEPTH_STENCIL_HACK
++					mark_as_dirty(fb->depthbuffer_ptr->depthData);
++#endif
++					fb->depthbuffer_ptr = NULL;
++				}
++				fb->depthbuffer_state &= ~DEPTHBUFFER_READY;
++				fb_set_msaa(fb, wanted);
++				vgl_log("%s:%d Scene drawn with multisample mode %d.\n", __FILE__, __LINE__, wanted);
++			}
++		}
++		cur_msaa = in_use_framebuffer ? in_use_framebuffer->msaa : msaa_mode;
++
+ 		// Ending drawing scene
+ 		if (needs_end_scene) {
+ 			scene_end();
+@@ -623,13 +649,20 @@ void scene_reset(void) {
+ #endif
+ 		} else {
+ 			// Double check that colorsurface and target texture are synced
+-			if (sceGxmColorSurfaceGetData(&active_write_fb->colorbuffer) != active_write_fb->tex->data) {
++			if (active_write_fb->tex && sceGxmColorSurfaceGetData(&active_write_fb->colorbuffer) != active_write_fb->tex->data) {
+ 				_glFramebufferTexture2D(active_write_fb, GL_COLOR_ATTACHMENT0, active_write_fb->tex, 1);
+ 			}
+ 			
++			// IB2: a depth texture may have been specified again since it was attached
++			if (active_write_fb->depth_tex && active_write_fb->depthbuffer.depthData != active_write_fb->depth_tex->data)
++				fb_sync_depth_texture(active_write_fb);
++			if (active_write_fb->depth_tex)
++				sceGxmDepthStencilSurfaceSetForceLoadMode(&active_write_fb->depthbuffer,
++					depth_load_useless ? SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_DISABLED : SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
++
+ 			// If the depthbuffer is dirty, we re-gen it
+ 			if (!(active_write_fb->depthbuffer_state & DEPTHBUFFER_READY)) {
+-				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL);
++				init_depth_stencil_buffer(active_write_fb->width, active_write_fb->height, &active_write_fb->depthbuffer, active_write_fb->depthbuffer_state == DEPTHBUFFER_WANTS_STENCIL, active_write_fb->msaa);
+ 				active_write_fb->depthbuffer_ptr = &active_write_fb->depthbuffer;
+ 				active_write_fb->depthbuffer_state |= DEPTHBUFFER_READY;
+ 			}
+@@ -639,7 +672,7 @@ void scene_reset(void) {
+ #ifdef HAVE_SHARED_RENDERTARGETS
+ 				active_write_fb->target = (SceGxmRenderTarget *)get_free_render_target(active_write_fb->width, active_write_fb->height);
+ #else
+-				int r = setup_render_target(&active_write_fb->target, active_write_fb->width, active_write_fb->height, 1);
++				int r = setup_render_target(&active_write_fb->target, active_write_fb->width, active_write_fb->height, 1, active_write_fb->msaa);
+ #ifdef LOG_ERRORS
+ 				if (r) {
+ 					vgl_log("%s:%d Failed to create a rendertarget of size %dx%d for framebuffer 0x%08X (%s).\n", __FILE__, __LINE__, active_write_fb->width, active_write_fb->height, active_write_fb, get_gxm_error_literal(r));
+@@ -687,8 +720,14 @@ void scene_reset(void) {
+ 		}
+ 
+ #ifndef DISABLE_TILE_CLIPPER
+-		if (scissor_test_state)
+-			sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, region.x, region.y, region.x + region.w - 1, region.y + region.h - 1);
++		if (scissor_test_state) {
++			int y = region.y;
++#ifndef HAVE_UNFLIPPED_FBOS
++			if (!is_rendering_display) // IB2: framebuffers are upside down here, as in update_scissor_test
++				y = region.gl_y > 0 ? region.gl_y : 0;
++#endif
++			sceGxmSetRegionClip(gxm_context, SCE_GXM_REGION_CLIP_OUTSIDE, region.x, y, region.x + region.w - 1, y + region.h - 1);
++		}
+ #endif
+ 	}
+ 	
+diff --git a/source/misc.c b/source/misc.c
+index 1a27d55..fc2c7fa 100644
+--- a/source/misc.c
++++ b/source/misc.c
+@@ -645,7 +645,11 @@ void glClear(GLbitfield mask) {
+ 		SET_GL_ERROR(GL_INVALID_VALUE);
+ 	}
+ #endif
++	// IB2: loading back a depth texture is wasted when all of it is cleared here
++	depth_load_useless = active_write_fb && active_write_fb->depth_tex && !scissor_test_state && depth_mask_state
++		&& (mask & GL_DEPTH_BUFFER_BIT) && ((mask & GL_STENCIL_BUFFER_BIT) || !active_write_fb->depth_tex->stencil_data);
+ 	scene_reset();
++	depth_load_useless = GL_FALSE;
+ 
+ 	// Invalidating viewport and culling
+ 	invalidate_viewport();
+@@ -668,7 +672,15 @@ void glClear(GLbitfield mask) {
+ 	sceGxmSetBackPolygonMode(gxm_context, SCE_GXM_POLYGON_MODE_TRIANGLE_FILL);
+ 
+ 	sceGxmSetVertexProgram(gxm_context, clear_vertex_program_patched);
+-	sceGxmSetFragmentProgram(gxm_context, is_fbo_float ? clear_fragment_program_float_patched : clear_fragment_program_patched);
++	if (cur_msaa != msaa_mode) { // IB2: the clear program of a multisampled scene, made on first use
++		static SceGxmFragmentProgram *p[2][3];
++		SceGxmFragmentProgram **q = &p[is_fbo_float ? 1 : 0][cur_msaa == SCE_GXM_MULTISAMPLE_4X ? 2 : cur_msaa == SCE_GXM_MULTISAMPLE_2X ? 1 : 0];
++		if (!*q) {
++			patch_fragment_program(gxm_shader_patcher, clear_fragment_id, is_fbo_float ? SCE_GXM_OUTPUT_REGISTER_FORMAT_HALF4 : SCE_GXM_OUTPUT_REGISTER_FORMAT_UCHAR4, cur_msaa, NULL, NULL, q);
++		}
++		sceGxmSetFragmentProgram(gxm_context, *q);
++	} else
++		sceGxmSetFragmentProgram(gxm_context, is_fbo_float ? clear_fragment_program_float_patched : clear_fragment_program_patched);
+ 
+ 	sceGxmReserveVertexDefaultUniformBuffer(gxm_context, &vbuffer);
+ 	sceGxmSetUniformDataF(vbuffer, clear_position, 0, 4, &clear_vertices->x);
+diff --git a/source/shared.h b/source/shared.h
+index c1943b1..6ba4100 100644
+--- a/source/shared.h
++++ b/source/shared.h
+@@ -216,6 +216,9 @@ typedef struct texture {
+ 	SceGxmTextureAddrMode v_mode;
+ 	SceGxmTextureMipFilter mip_filter;
+ 	uint32_t lod_bias;
++	GLboolean is_depth; // IB2: depth texture, usable as a framebuffer depth attachment
++	uint8_t msaa; // IB2: SceGxmMultisampleMode of a depth texture
++	void *stencil_data; // IB2: stencil plane of a packed depth/stencil texture
+ #ifdef HAVE_UNPURE_TEXTURES
+ 	int8_t mip_start;
+ #endif
+@@ -476,7 +479,7 @@ extern GLboolean prim_is_non_native; // Flag for when a primitive not supported
+ 	matrix3x3_invert(inverted, top_modelview_matrix); \
+ 	matrix3x3_transpose(normal_matrix, inverted);
+ 
+-#define rebuild_frag_shader(x, y, z, w) patch_fragment_program(gxm_shader_patcher, x, w, msaa_mode, &blend_info.info, z, y) // Creates a new patched fragment program with proper blend settings
++#define rebuild_frag_shader(x, y, z, w) patch_fragment_program(gxm_shader_patcher, x, w, cur_msaa, &blend_info.info, z, y) // Creates a new patched fragment program with proper blend settings
+ 
+ #ifdef HAVE_SOFTFP_ABI
+ extern __attribute__((naked)) void sceGxmSetViewport_sfp(SceGxmContext *context, float xOffset, float xScale, float yOffset, float yScale, float zOffset, float zScale);
+@@ -598,6 +601,8 @@ typedef struct {
+ 	int stride;
+ 	void *data;
+ 	texture *tex;
++	SceGxmMultisampleMode msaa; // IB2: comes from the depth texture
++	texture *depth_tex; // IB2: depth texture attached in place of a hidden depth buffer
+ } framebuffer;
+ 
+ // Query struct
+@@ -845,6 +850,9 @@ extern legacy_vtx_attachment current_vtx;
+ extern void *frag_uniforms;
+ extern void *vert_uniforms;
+ extern SceGxmMultisampleMode msaa_mode;
++extern GLboolean depth_only_framebuffers; // IB2
++extern volatile SceGxmMultisampleMode scene_msaa; // IB2: mode for display-sized depth textures
++extern SceGxmMultisampleMode cur_msaa; // IB2: mode of the scene being drawn
+ extern void *gxm_color_surfaces_addr[DISPLAY_MAX_BUFFER_COUNT]; // Display color surfaces memblock starting addresses
+ extern SceGxmColorSurface gxm_color_surfaces[DISPLAY_MAX_BUFFER_COUNT]; // Display color surfaces
+ extern unsigned int gxm_back_buffer_index; // Display back buffer id
+@@ -1169,6 +1177,7 @@ extern uint32_t vertex_array_unit; // Current in-use vertex array buffer unit
+ extern uint32_t uniform_array_unit; // Current in-use uniform buffer unit
+ 
+ extern GLenum orig_depth_test; // Original depth test state (used for depth test invalidation)
++extern GLboolean depth_load_useless; // IB2: the scene about to start clears its whole depth/stencil surface first
+ extern framebuffer *in_use_framebuffer; // Currently in use framebuffer
+ extern uint8_t dirty_framebuffer; // Flag wether current in use framebuffer is invalidated
+ 
+@@ -1198,7 +1207,7 @@ void init_gxm(void); // Inits sceGxm
+ void init_gxm_context(SceGxmContext **ctx, uint8_t ctx_slot); // Inits sceGxm context
+ void create_display_render_target(void); // Creates render target for the display
+ void init_display_color_surfaces(GLboolean is_swap); // Creates color surfaces for the display
+-void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil); // Creates depth and stencil surfaces
++void init_depth_stencil_buffer(uint32_t w, uint32_t h, SceGxmDepthStencilSurface *surface, GLboolean has_stencil, SceGxmMultisampleMode mode); // Creates depth and stencil surfaces
+ void init_display_depth_stencil_surfaces(void); // Creates depth and stencil surfaces for the display
+ void start_shader_patcher(void); // Creates a shader patcher instance
+ void scene_reset(void); // Resets drawing scene if required
+@@ -1323,6 +1332,49 @@ static inline __attribute__((always_inline)) uint32_t get_color_from_texture(Sce
+ 	}
+ }
+ 
++// IB2: changes how many samples per pixel a framebuffer is drawn with
++static inline void fb_set_msaa(framebuffer *fb, SceGxmMultisampleMode mode) {
++	if (fb->msaa == mode)
++		return;
++	fb->msaa = mode;
++	if (fb->target) {
++		mark_rt_as_dirty(fb->target);
++		fb->target = NULL;
++	}
++	if (fb->tex)
++		sceGxmColorSurfaceSetScaleMode(&fb->colorbuffer, mode == SCE_GXM_MULTISAMPLE_NONE ? SCE_GXM_COLOR_SURFACE_SCALE_NONE : SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE);
++}
++
++// IB2: detaches the depth texture of a framebuffer, if there is one
++static inline void fb_detach_depth_texture(framebuffer *fb) {
++	texture *old = fb->depth_tex;
++	if (!old)
++		return;
++	fb->depth_tex = NULL;
++	fb->depthbuffer_ptr = NULL;
++	fb->depthbuffer_state = DEPTHBUFFER_MISSING;
++	fb_set_msaa(fb, msaa_mode);
++	old->ref_counter--;
++	if (old->dirty && old->ref_counter == 0)
++		gpu_free_texture(old);
++}
++
++// IB2: points the framebuffer's depth surface at the attached depth texture. Its content is stored at
++// the end of each scene and loaded back at the next one, as OpenGL ES requires for a texture.
++static inline void fb_sync_depth_texture(framebuffer *fb) {
++	texture *tex = fb->depth_tex;
++	int w, h;
++	fb_set_msaa(fb, tex->msaa);
++	vglGetTexSizes(&tex->gxm_tex, &w, &h);
++	vglDepthStencilSurfaceInit(&fb->depthbuffer,
++		tex->stencil_data ? SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M_S8 : SCE_GXM_DEPTH_STENCIL_FORMAT_DF32M,
++		SCE_GXM_DEPTH_STENCIL_SURFACE_LINEAR, VGL_ALIGN(w, SCE_GXM_TILE_SIZEX), tex->data, tex->stencil_data);
++	sceGxmDepthStencilSurfaceSetForceLoadMode(&fb->depthbuffer, SCE_GXM_DEPTH_STENCIL_FORCE_LOAD_ENABLED);
++	sceGxmDepthStencilSurfaceSetForceStoreMode(&fb->depthbuffer, SCE_GXM_DEPTH_STENCIL_FORCE_STORE_ENABLED);
++	fb->depthbuffer_ptr = &fb->depthbuffer;
++	fb->depthbuffer_state |= DEPTHBUFFER_READY;
++}
++
+ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(framebuffer *fb, GLenum attachment, texture *tex, GLuint tex_id) {
+ 	// Extracting texture data
+ 	int old_w = fb->width, old_h = fb->height;
+@@ -1357,7 +1409,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ 				mark_rt_as_dirty(fb->target);
+ 				fb->target = NULL;
+ 			}
+-			if (fb->depthbuffer_ptr) {
++			if (fb->depthbuffer_ptr && !fb->depth_tex) {
+ #ifndef DEPTH_STENCIL_HACK
+ 				mark_as_dirty(fb->depthbuffer_ptr->depthData);
+ #endif
+@@ -1375,7 +1427,7 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ 
+ 		// Allocating colorbuffer
+ 		sceGxmColorSurfaceInit(&fb->colorbuffer, get_color_from_texture(fmt), SCE_GXM_COLOR_SURFACE_LINEAR,
+-			msaa_mode == SCE_GXM_MULTISAMPLE_NONE ? SCE_GXM_COLOR_SURFACE_SCALE_NONE : SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE,
++			fb->msaa == SCE_GXM_MULTISAMPLE_NONE ? SCE_GXM_COLOR_SURFACE_SCALE_NONE : SCE_GXM_COLOR_SURFACE_SCALE_MSAA_DOWNSCALE,
+ 			fb->is_float ? SCE_GXM_OUTPUT_REGISTER_SIZE_64BIT : SCE_GXM_OUTPUT_REGISTER_SIZE_32BIT,
+ 			fb->width, fb->height, VGL_ALIGN(fb->width, 8), fb->data);
+ 		
+@@ -1384,6 +1436,49 @@ static inline __attribute__((always_inline)) void _glFramebufferTexture2D(frameb
+ 			dirty_framebuffer = GL_TRUE;
+ 		}
+ 		break;
++	case GL_STENCIL_ATTACHMENT:
++		// The stencil plane of a packed texture always comes with its depth; a depth-only one has none
++		if (tex_id == 0 || (tex->is_depth && tex->stencil_data && fb->depth_tex == tex))
++			break;
++	case GL_DEPTH_ATTACHMENT:
++	case GL_DEPTH_STENCIL_ATTACHMENT:
++		if (tex_id != 0 && !tex->is_depth) {
++			SET_GL_ERROR(GL_INVALID_OPERATION)
++		}
++		if (fb->depth_tex)
++			fb_detach_depth_texture(fb);
++		else if (fb->depthbuffer_ptr) {
++#ifndef DEPTH_STENCIL_HACK
++			mark_as_dirty(fb->depthbuffer_ptr->depthData);
++#endif
++			fb->depthbuffer_ptr = NULL;
++		}
++		fb->depthbuffer_state = DEPTHBUFFER_MISSING;
++		if (tex_id != 0) {
++			fb->depth_tex = tex;
++			tex->ref_counter++;
++			fb_sync_depth_texture(fb);
++			// Depth-only framebuffer: no colour surface at all, the size is the depth texture's
++			if (!fb->tex) {
++				int w, h;
++				vglGetTexSizes(&tex->gxm_tex, &w, &h);
++				if (tex->msaa == SCE_GXM_MULTISAMPLE_4X)
++					w /= 2;
++				if (tex->msaa != SCE_GXM_MULTISAMPLE_NONE)
++					h /= 2;
++				if (fb->target && (w != fb->width || h != fb->height)) {
++					mark_rt_as_dirty(fb->target);
++					fb->target = NULL;
++				}
++				fb->width = w;
++				fb->height = h;
++				fb->is_float = GL_FALSE;
++				sceGxmColorSurfaceInitDisabled(&fb->colorbuffer);
++			}
++		}
++		if (in_use_framebuffer == fb)
++			dirty_framebuffer = GL_TRUE;
++		break;
+ 	default:
+ 		SET_GL_ERROR_WITH_VALUE(GL_INVALID_ENUM, attachment)
+ 	}
+diff --git a/source/textures.c b/source/textures.c
+index 27e8a6c..dad9eed 100644
+--- a/source/textures.c
++++ b/source/textures.c
+@@ -593,6 +593,21 @@ static inline __attribute__((always_inline)) void _glTexImage2D_FlatIMPL(texture
+ 	GLboolean fast_store = GL_FALSE;
+ 	GLboolean gamma_correction = GL_FALSE;
+ 
++	// IB2: depth textures (GL_OES_depth_texture, GL_OES_packed_depth_stencil)
++	if (format == GL_DEPTH_COMPONENT || format == GL_DEPTH_STENCIL) {
++#ifndef SKIP_ERROR_HANDLING
++		if (level != 0 || data != NULL) { // Only textures filled by the GPU are supported
++			SET_GL_ERROR(GL_INVALID_OPERATION)
++		}
++#endif
++		gpu_alloc_depth_texture(width, height, format == GL_DEPTH_STENCIL, tex);
++		vglSetTexUMode(&tex->gxm_tex, tex->u_mode);
++		vglSetTexVMode(&tex->gxm_tex, tex->v_mode);
++		vglSetTexMinFilter(&tex->gxm_tex, tex->min_filter);
++		vglSetTexMagFilter(&tex->gxm_tex, tex->mag_filter);
++		return;
++	}
++
+ 	/*
+ 	 * Callbacks are actually used to just perform down/up-sampling
+ 	 * between U8 texture formats. Reads are expected to give as result
+@@ -1824,6 +1839,7 @@ void glDeleteTextures(GLsizei n, const GLuint *gl_textures) {
+ 							fb = active_write_fb;
+ 						if (fb) {
+ 							gpu_free_texture(&texture_slots[i]);
++							fb_detach_depth_texture(fb);
+ 							if (fb->depthbuffer_ptr) {
+ 								mark_as_dirty(fb->depthbuffer_ptr->depthData);
+ 								fb->depthbuffer_ptr = NULL;
+diff --git a/source/utils/gpu_utils.c b/source/utils/gpu_utils.c
+index f54e9cf..d04f619 100644
+--- a/source/utils/gpu_utils.c
++++ b/source/utils/gpu_utils.c
+@@ -383,6 +383,51 @@ void gpu_alloc_cube_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format,
+ 	}
+ }
+ 
++// IB2: allocates a texture the GPU can both use as depth/stencil surface and sample
++void gpu_alloc_depth_texture(uint32_t w, uint32_t h, GLboolean has_stencil, texture *tex) {
++	if (tex->status == TEX_VALID)
++		gpu_free_texture_data(tex);
++
++	// Multisampled surfaces hold every sample: 2x doubles the lines, 4x doubles both sizes
++	const SceGxmMultisampleMode mode = (w == DISPLAY_WIDTH && h == DISPLAY_HEIGHT) ? scene_msaa : msaa_mode;
++	const uint32_t tw = mode == SCE_GXM_MULTISAMPLE_4X ? w * 2 : w;
++	const uint32_t th = mode != SCE_GXM_MULTISAMPLE_NONE ? h * 2 : h;
++	const uint32_t aligned_w = VGL_ALIGN(tw, SCE_GXM_TILE_SIZEX);
++	const uint32_t samples = aligned_w * VGL_ALIGN(th, SCE_GXM_TILE_SIZEY);
++	if (aligned_w != VGL_ALIGN(tw, 8)) { // A linear texture has lines aligned to 8 texels, a depth surface to 32
++		vgl_log("%s:%d Depth texture %ux%u: width not supported.\n", __FILE__, __LINE__, w, h);
++		SET_GL_ERROR(GL_INVALID_VALUE)
++	}
++
++	void *depth = gpu_alloc_mapped_aligned_for_gpu(SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, 4 * samples);
++	void *stencil = (depth && has_stencil) ? gpu_alloc_mapped_aligned_for_gpu(SCE_GXM_DEPTHSTENCIL_SURFACE_ALIGNMENT, samples) : NULL;
++	if (!depth || (has_stencil && !stencil)) {
++		vgl_log("%s:%d Depth texture %ux%u: out of memory.\n", __FILE__, __LINE__, w, h);
++		if (depth)
++			vgl_free(depth);
++		SET_GL_ERROR(GL_OUT_OF_MEMORY)
++	}
++
++	// Mask bit set, as for the surfaces that are loaded back
++	vgl_memset(depth, 0x80, 4 * samples);
++	if (stencil)
++		vgl_memset(stencil, 0, samples);
++
++	tex->mip_count = 1;
++	tex->use_mips = GL_FALSE;
++	vglInitLinearTexture(&tex->gxm_tex, depth, SCE_GXM_TEXTURE_FORMAT_DF32M, tw, th, 1);
++	tex->palette_data = NULL;
++	tex->format = SCE_GXM_TEXTURE_FORMAT_DF32M;
++	tex->is_depth = GL_TRUE;
++	tex->stencil_data = stencil;
++	tex->msaa = mode;
++	tex->status = TEX_VALID;
++	tex->data = depth;
++#ifndef TEXTURES_SPEEDHACK
++	tex->last_frame = OBJ_NOT_USED;
++#endif
++}
++
+ void gpu_alloc_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const void *data, texture *tex, uint8_t src_bpp, uint32_t (*read_cb)(void *), void (*write_cb)(void *, uint32_t), GLboolean fast_store) {
+ 	// If there's already a texture in passed texture object we first dealloc it
+ 	if (tex->status == TEX_VALID)
+@@ -697,8 +742,23 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 
+ 		if (mip_count >= mip_level)
+ 			texture_data = tex->data;
+-		else {
+-			texture_data = vgl_realloc(tex->data, tex_size);
++		else if (vgl_malloc_usable_size(tex->data) >= (size_t)tex_size) {
++			// ib1: the room for all the levels was taken with the second one.
++			texture_data = tex->data;
++			mip_count = mip_level;
++		} else {
++			// ib1: room for every level at once. Growing for each one moved the
++			// whole texture again and again, through memory slow to read.
++			int full_size = 0;
++			for (int l = 0, fw = aligned_max_width, fh = aligned_max_height;; l++, fw = MAX(fw / 2, 1), fh = MAX(fh / 2, 1)) {
++				full_size += gpu_get_compressed_mip_size(l, fw, fh, format);
++				if (fw == 1 && fh == 1)
++					break;
++			}
++			// ib1: the previous levels may still be on their way (sceGxmTransferCopy
++			// is asynchronous); moving the data before they land gives noise.
++			sceGxmTransferFinish();
++			texture_data = vgl_realloc(tex->data, MAX(full_size, tex_size));
+ 			if (!texture_data) {
+ 				// Reallocation in the same mspace failed, try manually.
+ 				texture_data = gpu_alloc_mapped_for_gpu(tex_size);
+@@ -737,7 +797,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC2_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC3_ABGR:
+ 				case SCE_GXM_TEXTURE_FORMAT_UBC5_GR:
+-					if (aligned_width == w && aligned_height == h && h <= 2048 && w <= 2048) {
++					if (0) { // IB2: never. RAW128 swizzled copies come out incomplete on a real console (512x256 in the first game, the 1024x1024 fight icons here); right in Vita3K
+ #ifdef TEXTURE_UPLOADS_SPEEDHACK
+ 						void *mapped_src = data;
+ #else
+@@ -746,7 +806,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ #endif
+ 						sceGxmTransferCopy(w / 4, h / 4, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+ 							SCE_GXM_TRANSFER_FORMAT_RAW128, SCE_GXM_TRANSFER_LINEAR, mapped_src, 0, 0, w * 4,
+-							SCE_GXM_TRANSFER_FORMAT_RAW128, SCE_GXM_TRANSFER_SWIZZLED, mip_data, 0, 0, w * 4, NULL, 0, NULL);
++							SCE_GXM_TRANSFER_FORMAT_RAW128, SCE_GXM_TRANSFER_SWIZZLED, mip_data, 0, 0, w * 4, NULL, 0, NULL); sceGxmTransferFinish(); // ib1: the source is recycled
+ 					} else {
+ 						SwizzleTexData128Bpp((uint8_t *)mip_data, (uint8_t *)data, 0, 0, ALIGNBLOCK(w, 4), ALIGNBLOCK(h, 4), ALIGNBLOCK(w, 4), ALIGNBLOCK(MIN(aligned_width, aligned_height), 4));
+ 					}
+@@ -764,7 +824,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ #endif
+ 						sceGxmTransferCopy(w / 8, h / 4, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+ 							SCE_GXM_TRANSFER_FORMAT_RAW64, SCE_GXM_TRANSFER_LINEAR, mapped_src, 0, 0, w,
+-							SCE_GXM_TRANSFER_FORMAT_RAW64, SCE_GXM_TRANSFER_SWIZZLED, mip_data, 0, 0, w, NULL, 0, NULL);
++							SCE_GXM_TRANSFER_FORMAT_RAW64, SCE_GXM_TRANSFER_SWIZZLED, mip_data, 0, 0, w, NULL, 0, NULL); sceGxmTransferFinish(); // ib1: the source is recycled
+ 					} else {
+ 						SwizzleTexData64Bpp((uint8_t *)mip_data, (uint8_t *)data, 0, 0, ALIGNBLOCK(w, 8), ALIGNBLOCK(h, 4), ALIGNBLOCK(w, 8), MIN(ALIGNBLOCK(aligned_width, 8), ALIGNBLOCK(aligned_height, 4)));
+ 					}
+@@ -779,7 +839,7 @@ void gpu_alloc_compressed_texture(int32_t mip_level, uint32_t w, uint32_t h, Sce
+ #endif
+ 						sceGxmTransferCopy(w / 4, h / 4, 0, 0, SCE_GXM_TRANSFER_COLORKEY_NONE,
+ 							SCE_GXM_TRANSFER_FORMAT_RAW64, SCE_GXM_TRANSFER_LINEAR, mapped_src, 0, 0, w * 2,
+-							SCE_GXM_TRANSFER_FORMAT_RAW64, SCE_GXM_TRANSFER_SWIZZLED, mip_data, 0, 0, w * 2, NULL, 0, NULL);
++							SCE_GXM_TRANSFER_FORMAT_RAW64, SCE_GXM_TRANSFER_SWIZZLED, mip_data, 0, 0, w * 2, NULL, 0, NULL); sceGxmTransferFinish(); // ib1: the source is recycled
+ 					} else {
+ 						SwizzleTexData64Bpp((uint8_t *)mip_data, (uint8_t *)data, 0, 0, ALIGNBLOCK(w, 4), ALIGNBLOCK(h, 4), ALIGNBLOCK(w, 4), MIN(ALIGNBLOCK(aligned_width, 4), ALIGNBLOCK(aligned_height, 4)));
+ 					}
+diff --git a/source/utils/gpu_utils.h b/source/utils/gpu_utils.h
+index 8abf57b..81e1285 100644
+--- a/source/utils/gpu_utils.h
++++ b/source/utils/gpu_utils.h
+@@ -133,6 +133,8 @@ static inline __attribute__((always_inline)) SceGxmTransferFormat tex_format_to_
+ }
+ 
+ // Alloc a texture
++// IB2: allocates a texture the GPU can both use as depth/stencil surface and sample
++void gpu_alloc_depth_texture(uint32_t w, uint32_t h, GLboolean has_stencil, texture *tex);
+ void gpu_alloc_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format, const void *data, texture *tex, uint8_t src_bpp, uint32_t (*read_cb)(void *), void (*write_cb)(void *, uint32_t), GLboolean fast_store);
+ 
+ // Alloc a cube texture
+@@ -152,6 +154,12 @@ void gpu_alloc_planar_texture(uint32_t w, uint32_t h, SceGxmTextureFormat format
+ 
+ // Dealloc a texture data
+ static inline __attribute__((always_inline)) void gpu_free_texture_data(texture *tex) {
++	// IB2: depth textures own a second plane
++	if (tex->stencil_data) {
++		mark_as_dirty(tex->stencil_data);
++		tex->stencil_data = NULL;
++	}
++	tex->is_depth = GL_FALSE;
+ 	// Deallocating texture
+ 	if (tex->data != NULL) {
+ #ifdef HAVE_TEX_CACHE
+diff --git a/source/vgl.c b/source/vgl.c
+index 743df03..9158da1 100644
+--- a/source/vgl.c
++++ b/source/vgl.c
+@@ -93,6 +93,10 @@ uint16_t *depth_clear_indices = NULL; // Memblock starting address for clear scr
+ 
+ // Internal stuffs
+ SceGxmMultisampleMode msaa_mode = SCE_GXM_MULTISAMPLE_NONE;
++volatile SceGxmMultisampleMode scene_msaa = SCE_GXM_MULTISAMPLE_NONE; // IB2: see vglSetSceneMultisample
++GLboolean depth_only_framebuffers = GL_FALSE; // IB2: see vglUseDepthOnlyFramebuffers
++void vglUseDepthOnlyFramebuffers(GLboolean usage) { depth_only_framebuffers = usage; }
++void vglSetSceneMultisample(SceGxmMultisampleMode mode) { scene_msaa = mode; }
+ extern GLboolean use_vram_for_usse;
+ 
+ uint16_t *default_idx_ptr; // sceGxm mapped progressive indices buffer
+diff --git a/source/vitaGL.h b/source/vitaGL.h
+index eb8571c..0fc441d 100644
+--- a/source/vitaGL.h
++++ b/source/vitaGL.h
+@@ -215,6 +215,9 @@ extern "C" {
+ #define GL_TEXTURE                                      0x1702
+ #define GL_COLOR_INDEX                                  0x1900
+ #define GL_DEPTH_COMPONENT                              0x1902
++#ifndef GL_DEPTH_STENCIL
++#define GL_DEPTH_STENCIL                                0x84F9
++#endif
+ #define GL_RED                                          0x1903
+ #define GL_GREEN                                        0x1904
+ #define GL_BLUE                                         0x1905
+@@ -1184,6 +1187,10 @@ void *vglGetTexDataPointer(GLenum target);
+ GLboolean vglInit(int legacy_pool_size);
+ 
+ // vitaGL init function with customizable resolution, RAM threshold and MSAA setup.
++// IB2: multisampling only for display-sized framebuffers with a depth texture made after this call
++void vglSetSceneMultisample(SceGxmMultisampleMode mode);
++// IB2: accept framebuffers that only have a depth texture (default: reported as not complete)
++void vglUseDepthOnlyFramebuffers(GLboolean usage);
+ GLboolean vglInitExtended(int legacy_pool_size, int width, int height, int ram_threshold, SceGxmMultisampleMode msaa);
+ 
+ // vitaGL init function with customizable resolution, memory pools sizes and MSAA setup.
