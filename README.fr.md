@@ -18,7 +18,7 @@ Le portage du premier jeu est ici : [infinity-blade-vita](https://github.com/sam
 ## Ce que le portage apporte
 
 - Toute l'histoire, avec ses lieux, la magie, les gemmes, l'équipement et les trésors.
-- **Jusqu'à 60 images/s.**
+- **60 images/s en combat.**
 - **Écran tactile et boutons**, en même temps ou au choix.
 - Un menu **COMMANDES** ajouté au jeu : chaque bouton peut recevoir l'action que vous voulez.
 - Un bouton **ANTIALIASING** dans les options, pour des bords plus lisses.

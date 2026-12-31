@@ -18,7 +18,7 @@ The port of the first game is here: [infinity-blade-vita](https://github.com/sam
 ## What it offers
 
 - The whole story, with its places, magic, gems, equipment and treasures.
-- **Up to 60 fps.**
+- **60 fps in fights.**
 - **Touch screen and buttons**, together or as you prefer.
 - A **CONTROLS** menu added to the game: give any button the action you want.
 - An **ANTIALIASING** button in the options, for smoother edges.
